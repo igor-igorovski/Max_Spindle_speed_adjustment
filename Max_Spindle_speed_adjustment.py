@@ -1,5 +1,7 @@
 import adsk.core
 import adsk.cam
+import json
+import os
 import re
 import traceback
 
@@ -13,6 +15,8 @@ TABLE_INPUT_ID = 'operationsTable'
 SUMMARY_INPUT_ID = 'summaryBox'
 INFO_INPUT_ID = 'infoBox'
 APPLY_ALL_INPUT_ID = 'applyAllButton'
+EXPORT_JSON_INPUT_ID = 'exportJsonButton'
+SETUP_FILTER_INPUT_ID = 'setupFilterDropdown'
 NAME_PREVIEW_LEN = 18
 TABLE_VISIBLE_ROWS = 15
 
@@ -20,6 +24,7 @@ _NUMBER_ONLY_RE = re.compile(r'^\s*[\d.eE+\-]+\s*$')
 _NUMBER_WITH_UNIT_RE = re.compile(r'^\s*([\d.eE+\-]+)\s*([A-Za-z°µμ/%].*?)\s*$')
 _SCALED_EXPRESSION_RE = re.compile(r'^\s*([\d.eE+\-]+)\s*\*\s*(.+?)\s*$')
 _VIOLATIONS_CACHE = []
+_VISIBLE_VIOLATIONS_CACHE = []
 _ROW_ACTIONS = {}
 _SUPPORTED_FEED_PARAMS = {
     'tool_feedCutting': 'Cutting Feedrate',
@@ -58,7 +63,7 @@ def _all_operations(cam):
     for i in range(cam.setups.count):
         setup = cam.setups.item(i)
         for j in range(setup.allOperations.count):
-            yield setup.allOperations.item(j)
+            yield setup, setup.allOperations.item(j)
 
 
 def _scale_expression(expr, factor):
@@ -298,7 +303,7 @@ def _feed_tooltip_text(item):
 def _collect_violations(cam):
     violations = []
 
-    for op in _all_operations(cam):
+    for setup, op in _all_operations(cam):
         try:
             params = op.parameters
             spindle_param = params.itemByName('tool_spindleSpeed')
@@ -339,6 +344,7 @@ def _collect_violations(cam):
             item = {
                 'name': op.name,
                 'name_short': _truncate_name(op.name),
+                'setup_name': getattr(setup, 'name', 'Unknown Setup'),
                 'op_type': _operation_type(op),
                 'tool_label': _tool_label(op),
                 'current_rpm': rpm,
@@ -357,7 +363,9 @@ def _collect_violations(cam):
 
 def _summary_text(violations):
     tools = sorted({item['tool_label'] for item in violations})
+    setups = sorted({item['setup_name'] for item in violations})
     lines = [
+        'Setups: {}'.format(len(setups)),
         'Operations: {}'.format(len(violations)),
         'Tools: {}'.format(len(tools)),
         'Target RPM: {}'.format(int(MAX_RPM)),
@@ -369,8 +377,74 @@ def _info_text():
     return (
         'Only operations above {} RPM are listed.\n'
         'Only plain numeric feed expressions are changed. Preview values are rounded to 2 decimals.\n'
-        'Toolpaths will regenerate after apply.'
+        'Toolpaths will regenerate after apply. Use Export JSON to save old/new values in the addon folder.'
     ).format(int(MAX_RPM))
+
+
+def _export_json_path():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_dir, 'max_spindle_speed_adjustment_export.json')
+
+
+def _json_ready_value(value):
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except Exception:
+        return str(value)
+
+
+def _violations_to_export_payload(violations):
+    operations = []
+    for item in violations:
+        feed_changes = []
+        for fp in item['feed_params']:
+            feed_changes.append({
+                'paramName': fp['name'],
+                'label': fp['label'],
+                'oldExpression': fp['expression'],
+                'oldExpressionUi': fp['expression_ui'],
+                'newExpression': fp['new_expression'],
+                'newExpressionUi': fp['new_expression_ui'],
+            })
+
+        operations.append({
+            'setupName': item['setup_name'],
+            'operationName': item['name'],
+            'operationType': item['op_type'],
+            'tool': item['tool_label'],
+            'currentRpm': _json_ready_value(item['current_rpm']),
+            'currentRpmUi': _format_rpm(item['current_rpm']),
+            'targetRpm': _json_ready_value(MAX_RPM),
+            'targetRpmUi': _format_rpm(MAX_RPM),
+            'correctionFactor': _json_ready_value(item['correction']),
+            'correctionFactorUi': _format_correction(item['correction']),
+            'spindleChange': {
+                'oldExpression': str(item['spindle_param'].expression),
+                'oldExpressionUi': _format_expression_for_ui(item['spindle_param'].expression),
+                'newExpression': str(int(MAX_RPM)),
+                'newExpressionUi': _format_rpm(MAX_RPM),
+            },
+            'feedChanges': feed_changes,
+        })
+
+    return {
+        'maxRpm': _json_ready_value(MAX_RPM),
+        'maxRpmUi': _format_rpm(MAX_RPM),
+        'operationCount': len(operations),
+        'setupCount': len({item['setup_name'] for item in violations}),
+        'exportedFrom': os.path.abspath(__file__),
+        'operations': operations,
+    }
+
+
+def _export_violations_to_json(violations):
+    path = _export_json_path()
+    payload = _violations_to_export_payload(violations)
+    with open(path, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+    return path
 
 
 def _add_read_only_cell(table_input, row, column, input_id, text, tooltip='', is_full_width=False):
@@ -446,6 +520,49 @@ def _populate_table(inputs, violations):
         except Exception:
             pass
         table_input.addCommandInput(feed_cell, row_index, 5, False)
+
+
+def _setup_names(violations):
+    return sorted({item['setup_name'] for item in violations})
+
+
+def _filter_violations_by_setup(violations, setup_name):
+    if not setup_name or setup_name == 'All Setups':
+        return list(violations)
+    return [item for item in violations if item['setup_name'] == setup_name]
+
+
+def _current_filtered_violations(inputs):
+    dropdown = inputs.itemById(SETUP_FILTER_INPUT_ID)
+    selected = 'All Setups'
+    try:
+        if dropdown and dropdown.selectedItem:
+            selected = dropdown.selectedItem.name
+    except Exception:
+        pass
+    return _filter_violations_by_setup(_VIOLATIONS_CACHE, selected)
+
+
+def _refresh_visible_data(cmd_inputs):
+    global _VISIBLE_VIOLATIONS_CACHE
+
+    _VISIBLE_VIOLATIONS_CACHE = _current_filtered_violations(cmd_inputs)
+
+    summary_input = cmd_inputs.itemById(SUMMARY_INPUT_ID)
+    if summary_input:
+        try:
+            summary_input.text = _summary_text(_VISIBLE_VIOLATIONS_CACHE)
+        except Exception:
+            pass
+
+    existing_table = cmd_inputs.itemById(TABLE_INPUT_ID)
+    if existing_table:
+        try:
+            existing_table.deleteMe()
+        except Exception:
+            pass
+
+    _populate_table(cmd_inputs, _VISIBLE_VIOLATIONS_CACHE)
 
 
 def _apply_corrections(violations):
@@ -542,12 +659,26 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
             if not changed_input:
                 return
 
+            if changed_input.id == SETUP_FILTER_INPUT_ID:
+                InputChangedHandler._updating = True
+                _refresh_visible_data(args.inputs)
+                return
+
             if changed_input.id == APPLY_ALL_INPUT_ID:
                 InputChangedHandler._updating = True
-                ok_count, err_lines = _apply_corrections(_VIOLATIONS_CACHE)
+                ok_count, err_lines = _apply_corrections(_VISIBLE_VIOLATIONS_CACHE)
                 _get_ui().messageBox(
-                    _all_changes_summary(_VIOLATIONS_CACHE, ok_count, err_lines),
+                    _all_changes_summary(_VISIBLE_VIOLATIONS_CACHE, ok_count, err_lines),
                     '{} - Done'.format(CMD_NAME)
+                )
+                return
+
+            if changed_input.id == EXPORT_JSON_INPUT_ID:
+                InputChangedHandler._updating = True
+                path = _export_violations_to_json(_VISIBLE_VIOLATIONS_CACHE)
+                _get_ui().messageBox(
+                    'JSON export saved to:\n{}'.format(path),
+                    CMD_NAME
                 )
                 return
 
@@ -581,9 +712,9 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
 class ExecuteHandler(adsk.core.CommandEventHandler):
     def notify(self, args):
         try:
-            ok_count, err_lines = _apply_corrections(_VIOLATIONS_CACHE)
+            ok_count, err_lines = _apply_corrections(_VISIBLE_VIOLATIONS_CACHE)
             _get_ui().messageBox(
-                _all_changes_summary(_VIOLATIONS_CACHE, ok_count, err_lines),
+                _all_changes_summary(_VISIBLE_VIOLATIONS_CACHE, ok_count, err_lines),
                 '{} - Done'.format(CMD_NAME)
             )
         except Exception:
@@ -592,10 +723,11 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
 
 class DestroyHandler(adsk.core.CommandEventHandler):
     def notify(self, args):
-        global _VIOLATIONS_CACHE, _ROW_ACTIONS
+        global _VIOLATIONS_CACHE, _VISIBLE_VIOLATIONS_CACHE, _ROW_ACTIONS
 
         try:
             _VIOLATIONS_CACHE = []
+            _VISIBLE_VIOLATIONS_CACHE = []
             _ROW_ACTIONS = {}
             adsk.terminate()
         except Exception:
@@ -604,7 +736,7 @@ class DestroyHandler(adsk.core.CommandEventHandler):
 
 class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
     def notify(self, args):
-        global _VIOLATIONS_CACHE
+        global _VIOLATIONS_CACHE, _VISIBLE_VIOLATIONS_CACHE
 
         try:
             app = _get_app()
@@ -626,6 +758,8 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 )
                 adsk.terminate()
                 return
+
+            _VISIBLE_VIOLATIONS_CACHE = list(_VIOLATIONS_CACHE)
 
             cmd = args.command
             cmd.isExecutedWhenPreEmpted = False
@@ -650,11 +784,20 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             summary_input = inputs.addTextBoxCommandInput(
                 SUMMARY_INPUT_ID,
                 'Summary',
-                _summary_text(_VIOLATIONS_CACHE),
+                _summary_text(_VISIBLE_VIOLATIONS_CACHE),
                 3,
                 True
             )
             summary_input.isFullWidth = True
+
+            setup_filter_input = inputs.addDropDownCommandInput(
+                SETUP_FILTER_INPUT_ID,
+                'Setup',
+                adsk.core.DropDownStyles.TextListDropDownStyle
+            )
+            setup_filter_input.listItems.add('All Setups', True)
+            for setup_name in _setup_names(_VIOLATIONS_CACHE):
+                setup_filter_input.listItems.add(setup_name, False)
 
             apply_all_input = inputs.addBoolValueInput(
                 APPLY_ALL_INPUT_ID,
@@ -669,6 +812,19 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             except Exception:
                 pass
 
+            export_json_input = inputs.addBoolValueInput(
+                EXPORT_JSON_INPUT_ID,
+                'Export JSON',
+                False,
+                '',
+                False
+            )
+            try:
+                export_json_input.text = 'Export JSON'
+                export_json_input.isFullWidth = False
+            except Exception:
+                pass
+
             info_input = inputs.addTextBoxCommandInput(
                 INFO_INPUT_ID,
                 'Info',
@@ -678,7 +834,7 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             )
             info_input.isFullWidth = True
 
-            _populate_table(inputs, _VIOLATIONS_CACHE)
+            _populate_table(inputs, _VISIBLE_VIOLATIONS_CACHE)
         except Exception:
             _get_ui().messageBox(traceback.format_exc(), 'Command Creation Error')
             adsk.terminate()
